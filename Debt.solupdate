@@ -1,0 +1,417 @@
+pragma solidity ^0.8.0;
+
+import '@openzeppelin/contracts/math/SafeMath.sol';
+import '@openzeppelin/contracts/security/ReentrancyGuard.sol';
+import '@openzeppelin/contracts/access/Ownable.sol';
+
+/**
+ * @title Debt
+ * @dev Système de prêt peer-to-peer avec système d'endossement
+ */
+contract Debt is ReentrancyGuard, Ownable {
+    using SafeMath for uint256;
+
+    // Constants
+    uint256 private constant INTEREST_RATE = 5; // 5%
+    uint256 private constant MAX_LOAN_RATIO = 2; // Moitié de l'endossement
+    uint256 private constant FORCE_CLOSE_DURATION = 60 days;
+    uint256 private constant ENDORSEMENT_SLASH_RATIO = 2; // 50%
+
+    // Enums pour meilleure lisibilité
+    enum DebtStatus { NONE, REQUESTED, ACCEPTED, COMPLETED }
+
+    // Events
+    event StakeMoney(address indexed staker, uint256 amount);
+    event WithdrawStakeMoney(address indexed staker, uint256 amount);
+    event EndorseUser(address indexed endorser, address indexed endorsed, uint256 amount);
+    event DeclineEndorsement(address indexed endorser, address indexed endorsed);
+    event RequestLending(address indexed requester, uint256 amount);
+    event LendMoney(address indexed debtor, address indexed lender, uint256 amount);
+    event RepayDebt(address indexed debtor, address indexed payer, uint256 amount);
+    event CloseDebt(address indexed debtor, uint256 interestPaid);
+    event ForceCloseDebt(address indexed debtor);
+
+    // Struct amélioré
+    struct Debt {
+        address debtor;
+        uint256 amount;
+        address lender;
+        DebtStatus status;
+        uint256 totalAmount; // amount + 5%
+        uint256 repaidAmount;
+        uint256 openingTime;
+    }
+
+    // Mappings
+    mapping(address => uint256) public stakedAmount;
+    mapping(address => mapping(address => bool)) public endorsements;
+    mapping(address => uint256) public endorsedStake;
+    mapping(address => uint256) public availableToEndorse;
+    mapping(address => mapping(address => uint256)) public userToEndorsedStake;
+    mapping(address => mapping(address => uint256)) public endorserToUserStake;
+    mapping(address => address[]) public userEndorsers;
+    mapping(address => Debt) public debts;
+
+    // Modifiers
+    modifier noActiveDebt(address _user) {
+        require(
+            debts[_user].status == DebtStatus.NONE,
+            "User has an active debt"
+        );
+        _;
+    }
+
+    modifier validDebtStatus(address _user, DebtStatus _status) {
+        require(
+            debts[_user].status == _status,
+            "Invalid debt status"
+        );
+        _;
+    }
+
+    /**
+     * @notice Retourne le montant staké par un utilisateur
+     */
+    function getStakedAmount(address _staker) public view returns (uint256) {
+        return stakedAmount[_staker];
+    }
+
+    /**
+     * @notice Retourne les adresses qui ont endossé un utilisateur
+     */
+    function getUserEndorsers(address _owner) 
+        public 
+        view 
+        returns (address[] memory) 
+    {
+        return userEndorsers[_owner];
+    }
+
+    /**
+     * @notice Retourne le nombre d'endosseurs
+     */
+    function getEndorsersCount(address _owner) 
+        public 
+        view 
+        returns (uint256) 
+    {
+        return userEndorsers[_owner].length;
+    }
+
+    /**
+     * @notice Stake de l'argent dans le contrat
+     */
+    function stakeMoney() public payable {
+        require(msg.value > 0, "Amount must be greater than 0");
+        
+        stakedAmount[msg.sender] = stakedAmount[msg.sender].add(msg.value);
+        availableToEndorse[msg.sender] = availableToEndorse[msg.sender].add(msg.value);
+        
+        emit StakeMoney(msg.sender, msg.value);
+    }
+
+    /**
+     * @notice Retire l'argent staké
+     */
+    function withdrawStakeMoney(uint256 _amount) public nonReentrant {
+        require(_amount > 0, "Amount must be greater than 0");
+        require(
+            stakedAmount[msg.sender] >= _amount,
+            "Insufficient staked amount"
+        );
+        require(
+            availableToEndorse[msg.sender] >= _amount,
+            "Cannot withdraw endorsed money"
+        );
+
+        stakedAmount[msg.sender] = stakedAmount[msg.sender].sub(_amount);
+        availableToEndorse[msg.sender] = availableToEndorse[msg.sender].sub(_amount);
+
+        (bool success, ) = msg.sender.call{value: _amount}("");
+        require(success, "Transfer failed");
+
+        emit WithdrawStakeMoney(msg.sender, _amount);
+    }
+
+    /**
+     * @notice Endosse un utilisateur avec un montant
+     */
+    function endorseUser(address _endorsed, uint256 _amount) 
+        public 
+        noActiveDebt(msg.sender) 
+    {
+        require(_endorsed != address(0), "Invalid endorsed address");
+        require(_endorsed != msg.sender, "Cannot endorse yourself");
+        require(_amount > 0, "Amount must be greater than 0");
+        require(
+            availableToEndorse[msg.sender] >= _amount,
+            "Insufficient endorsement stake"
+        );
+
+        if (!endorsements[msg.sender][_endorsed]) {
+            endorsements[msg.sender][_endorsed] = true;
+            userEndorsers[_endorsed].push(msg.sender);
+        }
+
+        availableToEndorse[msg.sender] = availableToEndorse[msg.sender].sub(_amount);
+        endorsedStake[_endorsed] = endorsedStake[_endorsed].add(_amount);
+        userToEndorsedStake[msg.sender][_endorsed] = userToEndorsedStake[msg.sender][_endorsed].add(_amount);
+        endorserToUserStake[_endorsed][msg.sender] = endorserToUserStake[_endorsed][msg.sender].add(_amount);
+
+        emit EndorseUser(msg.sender, _endorsed, _amount);
+    }
+
+    /**
+     * @notice Retire l'endossement d'un utilisateur
+     */
+    function declineEndorsement(address _endorsed) 
+        public 
+        noActiveDebt(_endorsed)
+    {
+        require(_endorsed != address(0), "Invalid endorsed address");
+        require(
+            userToEndorsedStake[msg.sender][_endorsed] > 0,
+            "No endorsement found"
+        );
+
+        uint256 amount = userToEndorsedStake[msg.sender][_endorsed];
+        
+        endorsements[msg.sender][_endorsed] = false;
+        availableToEndorse[msg.sender] = availableToEndorse[msg.sender].add(amount);
+        endorsedStake[_endorsed] = endorsedStake[_endorsed].sub(amount);
+        userToEndorsedStake[msg.sender][_endorsed] = 0;
+        endorserToUserStake[_endorsed][msg.sender] = 0;
+
+        _removeEndorser(_endorsed, msg.sender);
+
+        emit DeclineEndorsement(msg.sender, _endorsed);
+    }
+
+    /**
+     * @notice Demande un prêt
+     */
+    function requestLending() 
+        public 
+        noActiveDebt(msg.sender)
+    {
+        uint256 endorsedAmount = endorsedStake[msg.sender];
+        require(endorsedAmount > 0, "No endorsement available");
+
+        uint256 loanAmount = endorsedAmount.div(MAX_LOAN_RATIO);
+        uint256 interestAmount = (loanAmount.mul(INTEREST_RATE)).div(100);
+        uint256 totalAmount = loanAmount.add(interestAmount);
+
+        endorsedStake[msg.sender] = 0;
+        debts[msg.sender] = Debt({
+            debtor: msg.sender,
+            amount: loanAmount,
+            lender: address(0),
+            status: DebtStatus.REQUESTED,
+            totalAmount: totalAmount,
+            repaidAmount: 0,
+            openingTime: block.timestamp
+        });
+
+        emit RequestLending(msg.sender, loanAmount);
+    }
+
+    /**
+     * @notice Prête de l'argent à un utilisateur
+     */
+    function lendMoney(address payable _debtor) 
+        public 
+        payable 
+        nonReentrant
+        validDebtStatus(_debtor, DebtStatus.REQUESTED)
+    {
+        require(_debtor != address(0), "Invalid debtor address");
+        require(msg.value == debts[_debtor].amount, "Amount must match requested");
+
+        debts[_debtor].status = DebtStatus.ACCEPTED;
+        debts[_debtor].lender = msg.sender;
+        debts[_debtor].openingTime = block.timestamp;
+
+        (bool success, ) = _debtor.call{value: msg.value}("");
+        require(success, "Transfer failed");
+
+        emit LendMoney(_debtor, msg.sender, msg.value);
+    }
+
+    /**
+     * @notice Rembourse une dette
+     */
+    function repayDebt(address _debtor) 
+        public 
+        payable 
+        validDebtStatus(_debtor, DebtStatus.ACCEPTED)
+    {
+        require(_debtor != address(0), "Invalid debtor address");
+        require(msg.value > 0, "Amount must be greater than 0");
+        require(
+            debts[_debtor].repaidAmount.add(msg.value) <= debts[_debtor].totalAmount,
+            "Repayment exceeds total debt"
+        );
+
+        debts[_debtor].repaidAmount = debts[_debtor].repaidAmount.add(msg.value);
+
+        if (debts[_debtor].repaidAmount == debts[_debtor].totalAmount) {
+            debts[_debtor].status = DebtStatus.COMPLETED;
+        }
+
+        emit RepayDebt(_debtor, msg.sender, msg.value);
+    }
+
+    /**
+     * @notice Ferme une dette complétée
+     */
+    function closeDebt(address _debtor) 
+        public 
+        nonReentrant
+        validDebtStatus(_debtor, DebtStatus.COMPLETED)
+    {
+        require(_debtor != address(0), "Invalid debtor address");
+        
+        Debt memory debt = debts[_debtor];
+        uint256 interest = debt.totalAmount.sub(debt.amount);
+        uint256 lenderShare = interest.div(2);
+        uint256 endorserShare = interest.sub(lenderShare);
+
+        // Reward lender
+        stakedAmount[debt.lender] = stakedAmount[debt.lender].add(debt.amount).add(lenderShare);
+        availableToEndorse[debt.lender] = availableToEndorse[debt.lender].add(debt.amount).add(lenderShare);
+
+        // Distribute endorser rewards
+        _distributeEndorserRewards(_debtor, endorserShare);
+
+        // Clear debt
+        _clearDebt(_debtor);
+
+        emit CloseDebt(_debtor, interest);
+    }
+
+    /**
+     * @notice Force la liquidation d'une dette (après 60 jours)
+     */
+    function forceCloseDebt(address _debtor) 
+        public 
+        nonReentrant
+    {
+        require(
+            block.timestamp >= debts[_debtor].openingTime.add(FORCE_CLOSE_DURATION),
+            "Too early to force close"
+        );
+        require(debts[_debtor].status != DebtStatus.NONE, "No active debt");
+
+        DebtStatus status = debts[_debtor].status;
+        uint256 repaidAmount = debts[_debtor].repaidAmount;
+
+        // Remboursement du prêteur
+        stakedAmount[debts[_debtor].lender] = stakedAmount[debts[_debtor].lender].add(
+            debts[_debtor].amount
+        );
+
+        if (status == DebtStatus.REQUESTED) {
+            _forceCloseRequested(_debtor);
+        } else if (status == DebtStatus.ACCEPTED) {
+            _forceCloseAccepted(_debtor, repaidAmount);
+        }
+
+        _clearDebt(_debtor);
+        emit ForceCloseDebt(_debtor);
+    }
+
+    // ============== Internal Functions ==============
+
+    /**
+     * @notice Distribue les récompenses aux endosseurs
+     */
+    function _distributeEndorserRewards(address _debtor, uint256 _totalReward) internal {
+        uint256 totalEndorsedStake = debts[_debtor].amount.mul(2);
+
+        for (uint256 i = 0; i < userEndorsers[_debtor].length; i++) {
+            address endorser = userEndorsers[_debtor][i];
+            
+            if (endorser != address(0)) {
+                uint256 endorsedAmount = endorserToUserStake[_debtor][endorser];
+                uint256 reward = _totalReward.mul(endorsedAmount).div(totalEndorsedStake);
+
+                stakedAmount[endorser] = stakedAmount[endorser].add(reward);
+                availableToEndorse[endorser] = availableToEndorse[endorser].add(endorsedAmount).add(reward);
+            }
+        }
+    }
+
+    /**
+     * @notice Gère la fermeture forcée quand le prêt est en état REQUESTED
+     */
+    function _forceCloseRequested(address _debtor) internal {
+        for (uint256 i = 0; i < userEndorsers[_debtor].length; i++) {
+            address endorser = userEndorsers[_debtor][i];
+            
+            if (endorser != address(0)) {
+                uint256 endorsedAmount = endorserToUserStake[_debtor][endorser];
+                availableToEndorse[endorser] = availableToEndorse[endorser].add(endorsedAmount);
+            }
+        }
+    }
+
+    /**
+     * @notice Gère la fermeture forcée quand le prêt est en état ACCEPTED
+     */
+    function _forceCloseAccepted(address _debtor, uint256 _repaidAmount) internal {
+        uint256 totalEndorsedStake = debts[_debtor].amount.mul(2);
+
+        for (uint256 i = 0; i < userEndorsers[_debtor].length; i++) {
+            address endorser = userEndorsers[_debtor][i];
+            
+            if (endorser != address(0)) {
+                uint256 endorsedAmount = endorserToUserStake[_debtor][endorser];
+                uint256 slashAmount = endorsedAmount.div(ENDORSEMENT_SLASH_RATIO);
+                uint256 restoreAmount = _repaidAmount.mul(endorsedAmount).div(totalEndorsedStake);
+
+                availableToEndorse[endorser] = availableToEndorse[endorser]
+                    .sub(slashAmount)
+                    .add(restoreAmount);
+                stakedAmount[endorser] = stakedAmount[endorser]
+                    .sub(slashAmount)
+                    .add(restoreAmount);
+            }
+        }
+    }
+
+    /**
+     * @notice Supprime un endosseur de la liste
+     */
+    function _removeEndorser(address _endorsed, address _endorser) internal {
+        address[] storage endorsers = userEndorsers[_endorsed];
+        
+        for (uint256 i = 0; i < endorsers.length; i++) {
+            if (endorsers[i] == _endorser) {
+                endorsers[i] = address(0);
+                break;
+            }
+        }
+    }
+
+    /**
+     * @notice Réinitialise les données d'une dette
+     */
+    function _clearDebt(address _debtor) internal {
+        debts[_debtor] = Debt({
+            debtor: address(0),
+            amount: 0,
+            lender: address(0),
+            status: DebtStatus.NONE,
+            totalAmount: 0,
+            repaidAmount: 0,
+            openingTime: 0
+        });
+    }
+
+    /**
+     * @notice Fallback rejeté
+     */
+    receive() external payable {
+        revert("Direct transfers not allowed");
+    }
+}
